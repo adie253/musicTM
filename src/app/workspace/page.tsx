@@ -140,7 +140,7 @@ function parseLrc(lrc: string): Array<{ time: number; text: string }> {
 export default function WorkspacePage() {
   const router = useRouter();
   const [user, setUser] = useState<{ id: string; username: string; email: string; displayName?: string } | null>(null);
-  const [activeTab, setActiveTab] = useState<'listen' | 'explore' | 'videos' | 'movies' | 'tracks' | 'playlists' | 'favorites' | 'upload' | 'profile'>('listen');
+  const [activeTab, setActiveTab] = useState<'listen' | 'explore' | 'videos' | 'movies' | 'party' | 'tracks' | 'playlists' | 'favorites' | 'upload' | 'profile'>('listen');
 
   // Data states
   const [tracks, setTracks] = useState<Track[]>([]);
@@ -175,6 +175,28 @@ export default function WorkspacePage() {
   const [exploreExternalSearch, setExploreExternalSearch] = useState<{ query: string; nonce: number } | null>(null);
   const activeLyricRef = useRef<HTMLDivElement | null>(null);
   const lyricsScrollRef = useRef<HTMLDivElement | null>(null);
+
+  // Listening Party state
+  const [partyState, setPartyState] = useState<{
+    code: string;
+    name: string;
+    hostName: string;
+    isHost: boolean;
+    isPlaying: boolean;
+    positionSec: number;
+    updatedAt: number;
+  } | null>(null);
+  const [partyJoinCode, setPartyJoinCode] = useState('');
+  const [partyNameInput, setPartyNameInput] = useState('');
+  const [partyLoading, setPartyLoading] = useState(false);
+  const [partySyncBlocked, setPartySyncBlocked] = useState(false);
+  const [partyQueue, setPartyQueue] = useState<Array<{ id: string; track: Track; addedBy: string }>>([]);
+
+  // Listen history & history-based suggestions
+  const [listenHistory, setListenHistory] = useState<Track[]>([]);
+  const [suggestedSongs, setSuggestedSongs] = useState<Track[]>([]);
+  const [suggestedLoading, setSuggestedLoading] = useState(false);
+  const suggestedSeedIdRef = useRef<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -407,14 +429,28 @@ export default function WorkspacePage() {
 
     if (!currentTrack) return;
 
+    // In a party, only the host advances playback
+    if (partyState && !partyState.isHost) {
+      return;
+    }
+
+    // Host: play next song from party queue first
+    if (partyState?.isHost && partyQueue.length > 0) {
+      handlePlayFromPartyQueue(partyQueue[0]);
+      return;
+    }
+
     setHistoryIds((prev) => new Set([...prev, currentTrack.id]));
 
-    const pool = currentTrack.isOnlineStream && onlineQueue.length > 0 ? onlineQueue : tracks;
-    const currentIndex = pool.findIndex((t) => t.id === currentTrack.id);
+    // If not in a party, advance through local/online queue first
+    if (!partyState) {
+      const pool = currentTrack.isOnlineStream && onlineQueue.length > 0 ? onlineQueue : tracks;
+      const currentIndex = pool.findIndex((t) => t.id === currentTrack.id);
 
-    if (currentIndex !== -1 && currentIndex < pool.length - 1) {
-      playTrack(pool[currentIndex + 1]);
-      return;
+      if (currentIndex !== -1 && currentIndex < pool.length - 1) {
+        playTrack(pool[currentIndex + 1]);
+        return;
+      }
     }
 
     if (isAutoplayEnabled) {
@@ -653,20 +689,380 @@ export default function WorkspacePage() {
     }
   }, [volume, isMuted]);
 
+  // Stop audio and collapse player when switching to YouTube tab
+  useEffect(() => {
+    if (activeTab === 'videos') {
+      if (audioRef.current && !audioRef.current.paused) {
+        audioRef.current.pause();
+      }
+      setIsPlaying(false);
+      setIsExpandedPlayer(false);
+    }
+  }, [activeTab]);
+
+  // Load listen history from localStorage on mount
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem('musictm_listen_history');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) setListenHistory(parsed);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  // Fetch suggested songs based on most recent listen history
+  useEffect(() => {
+    if (listenHistory.length === 0) return;
+    const seed = listenHistory[0];
+    if (!seed || suggestedSeedIdRef.current === seed.id) return;
+    suggestedSeedIdRef.current = seed.id;
+
+    let cancelled = false;
+    setSuggestedLoading(true);
+    fetch(
+      `/api/jiosaavn/recommend?title=${encodeURIComponent(seed.title)}&artist=${encodeURIComponent(
+        seed.artist || ''
+      )}&album=${encodeURIComponent(seed.album || '')}&id=${encodeURIComponent(seed.id)}`
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data?.results) return;
+        const historyIdSet = new Set(listenHistory.map((h) => h.id));
+        const mapped: Track[] = data.results
+          .map((song: any) => {
+            const rawMediaUrl = song.mediaUrls?.[onlineBitrate] || song.mediaUrls?.['96'] || '';
+            return {
+              id: `saavn_${song.id}`,
+              title: song.title,
+              artist: song.artist,
+              album: song.album || 'Suggested',
+              duration: song.duration,
+              fileSize: Math.round((song.duration || 180) * 12000),
+              visibility: 'public' as const,
+              uploaderName: 'Suggested',
+              createdAt: Date.now(),
+              streamUrl: rawMediaUrl
+                ? `/api/jiosaavn/stream?url=${encodeURIComponent(rawMediaUrl)}&bitrate=${onlineBitrate}`
+                : undefined,
+              imageUrl: song.image,
+              isOnlineStream: true,
+            };
+          })
+          .filter((t: Track) => t.streamUrl && !historyIdSet.has(t.id));
+        setSuggestedSongs(mapped.slice(0, 12));
+      })
+      .catch((err) => console.warn('Suggested songs fetch error:', err))
+      .finally(() => {
+        if (!cancelled) setSuggestedLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [listenHistory, onlineBitrate]);
+
+  async function syncPartyToServer(
+    code: string,
+    payload: { track?: Track | null; isPlaying?: boolean; positionSec?: number }
+  ) {
+    try {
+      await fetch(`/api/party/${encodeURIComponent(code)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      console.warn('Party sync error:', err);
+    }
+  }
+
+  async function handleCreateParty() {
+    setPartyLoading(true);
+    try {
+      const res = await fetch('/api/party', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: partyNameInput.trim() || undefined,
+          track: currentTrack,
+          isPlaying,
+          positionSec: Math.floor(audioRef.current?.currentTime || currentTime || 0),
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.party) {
+        setPartyState({
+          code: data.party.code,
+          name: data.party.name,
+          hostName: data.party.hostName,
+          isHost: true,
+          isPlaying: data.party.isPlaying,
+          positionSec: data.party.positionSec,
+          updatedAt: data.party.updatedAt,
+        });
+        setPartyNameInput('');
+        showToast(`Party started: ${data.party.code}`);
+      } else {
+        showToast(data.error || 'Failed to create party');
+      }
+    } catch {
+      showToast('Failed to create party');
+    } finally {
+      setPartyLoading(false);
+    }
+  }
+
+  async function handleJoinParty(e?: React.FormEvent) {
+    e?.preventDefault();
+    const code = partyJoinCode.trim().toUpperCase();
+    if (!code) return;
+    setPartyLoading(true);
+    try {
+      const res = await fetch(`/api/party/${encodeURIComponent(code)}`);
+      const data = await res.json();
+      if (res.ok && data.party) {
+        const p = data.party;
+        setPartyState({
+          code: p.code,
+          name: p.name,
+          hostName: p.hostName,
+          isHost: p.isHost,
+          isPlaying: p.isPlaying,
+          positionSec: p.positionSec,
+          updatedAt: p.updatedAt,
+        });
+        setPartyJoinCode('');
+        setPartySyncBlocked(false);
+        setPartyQueue(p.queue || []);
+        showToast(`Joined party ${p.code}`);
+      } else {
+        showToast(data.error || 'Party not found');
+      }
+    } catch {
+      showToast('Failed to join party');
+    } finally {
+      setPartyLoading(false);
+    }
+  }
+
+  async function handleLeaveOrEndParty() {
+    if (!partyState) return;
+    if (partyState.isHost) {
+      await fetch(`/api/party/${encodeURIComponent(partyState.code)}`, { method: 'DELETE' }).catch(() => {});
+      showToast('Party ended');
+    } else {
+      showToast('Left party');
+    }
+    setPartyState(null);
+    setPartySyncBlocked(false);
+    setPartyQueue([]);
+  }
+
+  async function handleAddToPartyQueue(track: Track) {
+    if (!partyState) return;
+    try {
+      const res = await fetch(`/api/party/${encodeURIComponent(partyState.code)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ track }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        showToast(data.message || 'Added to party queue');
+        const refresh = await fetch(`/api/party/${encodeURIComponent(partyState.code)}`).then((r) => (r.ok ? r.json() : null));
+        if (refresh?.party?.queue) setPartyQueue(refresh.party.queue);
+      } else {
+        showToast(data.error || 'Failed to add to party queue');
+      }
+    } catch {
+      showToast('Failed to add to party queue');
+    }
+  }
+
+  async function handleRemoveFromPartyQueue(queueItemId: string) {
+    if (!partyState?.isHost) return;
+    setPartyQueue((prev) => prev.filter((q) => q.id !== queueItemId));
+    await fetch(
+      `/api/party/${encodeURIComponent(partyState.code)}?queueItemId=${encodeURIComponent(queueItemId)}`,
+      { method: 'DELETE' }
+    ).catch(() => {});
+  }
+
+  function handlePlayFromPartyQueue(item: { id: string; track: Track; addedBy: string }) {
+    if (!partyState?.isHost) return;
+    playTrack(item.track);
+    handleRemoveFromPartyQueue(item.id);
+  }
+
+  // Host heartbeat & queue refresh so host sees songs added by members
+  useEffect(() => {
+    if (!partyState?.isHost) return;
+    const refreshQueue = async () => {
+      try {
+        const res = await fetch(`/api/party/${encodeURIComponent(partyState.code)}`);
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.party?.queue) setPartyQueue(data.party.queue);
+        }
+      } catch {}
+    };
+    refreshQueue();
+    const timer = setInterval(() => {
+      refreshQueue();
+      if (isPlaying) {
+        syncPartyToServer(partyState.code, {
+          track: currentTrack,
+          isPlaying: true,
+          positionSec: Math.floor(audioRef.current?.currentTime || 0),
+        });
+      }
+    }, 3500);
+    return () => clearInterval(timer);
+  }, [partyState?.code, partyState?.isHost, isPlaying, currentTrack?.id]);
+
+  // Listener polling to stay synced with host across devices
+  useEffect(() => {
+    if (!partyState || partyState.isHost) return;
+    let active = true;
+
+    const poll = async () => {
+      try {
+        const res = await fetch(`/api/party/${encodeURIComponent(partyState.code)}`);
+        if (res.status === 404) {
+          if (active) {
+            setPartyState(null);
+            showToast('Party ended by host');
+          }
+          return;
+        }
+        if (!res.ok || !active) return;
+        const data = await res.json();
+        const p = data.party;
+        if (!p || !active) return;
+
+        setPartyState((prev) =>
+          prev
+            ? {
+                ...prev,
+                isPlaying: p.isPlaying,
+                positionSec: p.positionSec,
+                updatedAt: p.updatedAt,
+              }
+            : null
+        );
+
+        setPartyQueue(p.queue || []);
+
+        const remoteTrack: Track | null = p.track || null;
+        if (!remoteTrack) return;
+
+        const elapsed = p.isPlaying ? Math.max(0, (p.serverTime - p.updatedAt) / 1000) : 0;
+        const targetPos = p.positionSec + elapsed;
+        const audio = audioRef.current;
+
+        if (currentTrack?.id !== remoteTrack.id) {
+          setCurrentTrack(remoteTrack);
+          setCurrentTime(targetPos);
+          if (audio) {
+            audio.src = remoteTrack.streamUrl || `/api/tracks/${remoteTrack.id}/stream`;
+            audio.volume = isMuted ? 0 : volume;
+            audio.load();
+            const onLoaded = () => {
+              if (targetPos > 1) audio.currentTime = targetPos;
+              audio.removeEventListener('loadedmetadata', onLoaded);
+            };
+            audio.addEventListener('loadedmetadata', onLoaded);
+            if (p.isPlaying) {
+              audio
+                .play()
+                .then(() => {
+                  setIsPlaying(true);
+                  setPartySyncBlocked(false);
+                })
+                .catch(() => {
+                  setIsPlaying(false);
+                  setPartySyncBlocked(true);
+                });
+            } else {
+              audio.pause();
+              setIsPlaying(false);
+            }
+          }
+        } else if (audio) {
+          if (Math.abs(audio.currentTime - targetPos) > 2.5) {
+            audio.currentTime = targetPos;
+            setCurrentTime(targetPos);
+          }
+          if (p.isPlaying && audio.paused) {
+            audio
+              .play()
+              .then(() => {
+                setIsPlaying(true);
+                setPartySyncBlocked(false);
+              })
+              .catch(() => {
+                setIsPlaying(false);
+                setPartySyncBlocked(true);
+              });
+          } else if (!p.isPlaying && !audio.paused) {
+            audio.pause();
+            setIsPlaying(false);
+          }
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+
+    poll();
+    const interval = setInterval(poll, 1500);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [partyState?.code, partyState?.isHost, currentTrack?.id, isMuted, volume]);
+
   // Audio Playback
   function playTrack(track: Track) {
     setPlaybackError(null);
+
+    setListenHistory((prev) => {
+      const next = [track, ...prev.filter((t) => t.id !== track.id)].slice(0, 15);
+      try {
+        localStorage.setItem('musictm_listen_history', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
 
     if (currentTrack?.id === track.id) {
       if (isPlaying) {
         audioRef.current?.pause();
         setIsPlaying(false);
+        if (partyState?.isHost) {
+          syncPartyToServer(partyState.code, {
+            track,
+            isPlaying: false,
+            positionSec: Math.floor(audioRef.current?.currentTime || 0),
+          });
+        }
       } else {
         if (audioRef.current) {
           audioRef.current.volume = isMuted ? 0 : volume;
         }
         audioRef.current?.play();
         setIsPlaying(true);
+        if (partyState?.isHost) {
+          syncPartyToServer(partyState.code, {
+            track,
+            isPlaying: true,
+            positionSec: Math.floor(audioRef.current?.currentTime || 0),
+          });
+        }
       }
       return;
     }
@@ -675,6 +1071,9 @@ export default function WorkspacePage() {
     setCurrentTime(0);
     setIsBuffering(true);
     setIsPlaying(true);
+    if (partyState?.isHost) {
+      syncPartyToServer(partyState.code, { track, isPlaying: true, positionSec: 0 });
+    }
 
     if (audioRef.current) {
       audioRef.current.src = track.streamUrl || `/api/tracks/${track.id}/stream`;
@@ -703,10 +1102,24 @@ export default function WorkspacePage() {
     if (isPlaying) {
       audioRef.current.pause();
       setIsPlaying(false);
+      if (partyState?.isHost) {
+        syncPartyToServer(partyState.code, {
+          track: currentTrack,
+          isPlaying: false,
+          positionSec: Math.floor(audioRef.current.currentTime || 0),
+        });
+      }
     } else {
       audioRef.current.volume = isMuted ? 0 : volume;
       audioRef.current.play().catch((err) => console.warn('Play error:', err));
       setIsPlaying(true);
+      if (partyState?.isHost) {
+        syncPartyToServer(partyState.code, {
+          track: currentTrack,
+          isPlaying: true,
+          positionSec: Math.floor(audioRef.current.currentTime || 0),
+        });
+      }
     }
   }
 
@@ -724,6 +1137,13 @@ export default function WorkspacePage() {
     setCurrentTime(newTime);
     if (audioRef.current) {
       audioRef.current.currentTime = newTime;
+    }
+    if (partyState?.isHost && currentTrack) {
+      syncPartyToServer(partyState.code, {
+        track: currentTrack,
+        isPlaying,
+        positionSec: Math.floor(newTime),
+      });
     }
   }
 
@@ -1424,6 +1844,27 @@ export default function WorkspacePage() {
             </button>
 
             <button
+              onClick={() => { setSearchQuery(''); setSelectedUserFilter(null); setActiveTab('party'); }}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.75rem',
+                padding: '0.6rem 0.75rem',
+                borderRadius: 'var(--radius-sm)',
+                background: activeTab === 'party' ? 'rgba(250, 36, 60, 0.15)' : 'transparent',
+                color: activeTab === 'party' ? 'var(--apple-pink)' : 'var(--text-white)',
+                border: 'none',
+                fontWeight: activeTab === 'party' ? 600 : 500,
+                fontSize: '0.875rem',
+                cursor: 'pointer',
+                textAlign: 'left',
+              }}
+            >
+              <Users size={18} />
+              <span>{partyState ? `Party (${partyState.code})` : 'Listening Party'}</span>
+            </button>
+
+            <button
               onClick={() => { setSearchQuery(''); setSelectedUserFilter(null); setActiveTab('upload'); }}
               style={{
                 display: 'flex',
@@ -1718,7 +2159,7 @@ export default function WorkspacePage() {
           style={{
             flex: 1,
             padding: '1.75rem 1.5rem',
-            paddingBottom: currentTrack ? '145px' : '90px',
+            paddingBottom: currentTrack && activeTab !== 'videos' ? '145px' : '90px',
             maxWidth: '1200px',
             margin: '0 auto',
             width: '100%',
@@ -1989,6 +2430,248 @@ export default function WorkspacePage() {
               {/* TAB: MOVIES & TRAILERS */}
               {activeTab === 'movies' && (
                 <MoviesView />
+              )}
+
+              {/* TAB: LISTENING PARTY (MULTI-DEVICE SYNC) */}
+              {activeTab === 'party' && (
+                <div style={{ maxWidth: '720px', margin: '0 auto' }}>
+                  <div style={{ marginBottom: '1.75rem' }}>
+                    <h1 style={{ fontSize: '2rem', fontWeight: 800, letterSpacing: '-0.03em', marginBottom: '0.35rem' }}>
+                      Listening Party
+                    </h1>
+                    <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
+                      Listen together in real time across multiple devices using a party code.
+                    </p>
+                  </div>
+
+                  {partyState ? (
+                    <div className="apple-glass" style={{ padding: '1.75rem', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
+                        <div>
+                          <div style={{ fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.08em', color: 'var(--apple-pink)', marginBottom: '0.25rem' }}>
+                            {partyState.isHost ? 'Hosting Party' : `Joined @${partyState.hostName}`}
+                          </div>
+                          <h2 style={{ fontSize: '1.4rem', fontWeight: 800 }}>{partyState.name}</h2>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                          <div style={{
+                            padding: '0.45rem 0.9rem',
+                            borderRadius: 'var(--radius-md)',
+                            background: 'rgba(255,255,255,0.08)',
+                            border: '1px solid rgba(255,255,255,0.14)',
+                            fontFamily: 'var(--font-mono)',
+                            fontWeight: 700,
+                            fontSize: '1rem',
+                            letterSpacing: '0.12em',
+                          }}>
+                            {partyState.code}
+                          </div>
+                          <button
+                            onClick={() => {
+                              navigator.clipboard?.writeText(partyState.code);
+                              showToast('Party code copied');
+                            }}
+                            className="btn-apple-secondary"
+                            style={{ padding: '0.5rem 0.9rem', fontSize: '0.8rem' }}
+                          >
+                            Copy Code
+                          </button>
+                        </div>
+                      </div>
+
+                      <div style={{
+                        padding: '1rem',
+                        borderRadius: 'var(--radius-md)',
+                        background: 'rgba(255,255,255,0.04)',
+                        border: '1px solid rgba(255,255,255,0.08)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '1rem',
+                        flexWrap: 'wrap',
+                      }}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: '0.75rem', color: 'var(--text-tertiary)', marginBottom: '0.2rem' }}>
+                            Now Synced
+                          </div>
+                          <div style={{ fontWeight: 600, fontSize: '0.95rem' }}>
+                            {currentTrack ? `${currentTrack.title} — ${currentTrack.artist}` : 'No song playing yet'}
+                          </div>
+                        </div>
+                        <span style={{
+                          fontSize: '0.75rem',
+                          fontWeight: 700,
+                          padding: '0.25rem 0.7rem',
+                          borderRadius: '999px',
+                          background: isPlaying ? 'rgba(48, 209, 88, 0.16)' : 'rgba(255, 255, 255, 0.08)',
+                          color: isPlaying ? 'var(--apple-green)' : 'var(--text-secondary)',
+                        }}>
+                          {isPlaying ? 'Playing' : 'Paused'}
+                        </span>
+                      </div>
+
+                      {partySyncBlocked && !partyState.isHost && (
+                        <button
+                          onClick={() => {
+                            if (audioRef.current) {
+                              audioRef.current.volume = isMuted ? 0 : volume;
+                              audioRef.current.play().then(() => {
+                                setIsPlaying(true);
+                                setPartySyncBlocked(false);
+                              }).catch(() => {});
+                            }
+                          }}
+                          className="btn-apple-primary"
+                          style={{ justifyContent: 'center' }}
+                        >
+                          <Play size={16} fill="#ffffff" />
+                          <span>Tap to Sync Audio</span>
+                        </button>
+                      )}
+
+                      <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+                        <button
+                          onClick={() => setActiveTab('explore')}
+                          className="btn-apple-primary"
+                          style={{ fontSize: '0.85rem' }}
+                        >
+                          <Radio size={15} />
+                          <span>{partyState.isHost ? 'Pick Songs' : 'Add Songs to Queue'}</span>
+                        </button>
+                        <button
+                          onClick={handleLeaveOrEndParty}
+                          className="btn-apple-secondary"
+                          style={{ fontSize: '0.85rem', color: '#ff6b81' }}
+                        >
+                          <span>{partyState.isHost ? 'End Party' : 'Leave Party'}</span>
+                        </button>
+                      </div>
+
+                      {/* Party Queue */}
+                      <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: '1.1rem' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', gap: '0.5rem', flexWrap: 'wrap' }}>
+                          <div style={{ fontSize: '0.9rem', fontWeight: 700 }}>
+                            Party Queue ({partyQueue.length})
+                          </div>
+                          {!partyState.isHost && (
+                            <span style={{ fontSize: '0.75rem', color: 'var(--text-tertiary)' }}>
+                              Anyone can add songs • Only the host can change or play
+                            </span>
+                          )}
+                        </div>
+
+                        {partyQueue.length === 0 ? (
+                          <div style={{ fontSize: '0.82rem', color: 'var(--text-tertiary)', padding: '0.75rem 0' }}>
+                            No songs in queue yet. Use the 3-dots menu on any song to add it to the party list.
+                          </div>
+                        ) : (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                            {partyQueue.map((item, idx) => (
+                              <div
+                                key={item.id}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '0.75rem',
+                                  padding: '0.6rem 0.75rem',
+                                  borderRadius: 'var(--radius-sm)',
+                                  background: 'rgba(255,255,255,0.04)',
+                                  border: '1px solid rgba(255,255,255,0.06)',
+                                }}
+                              >
+                                <span style={{ fontSize: '0.78rem', color: 'var(--text-tertiary)', minWidth: '1.25rem' }}>
+                                  {idx + 1}
+                                </span>
+                                <div style={{ flex: 1, minWidth: 0 }}>
+                                  <div style={{ fontWeight: 600, fontSize: '0.88rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    {item.track.title}
+                                  </div>
+                                  <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    {item.track.artist} • Added by @{item.addedBy}
+                                  </div>
+                                </div>
+                                {partyState.isHost && (
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexShrink: 0 }}>
+                                    <button
+                                      onClick={() => handlePlayFromPartyQueue(item)}
+                                      className="btn-apple-primary"
+                                      style={{ padding: '0.35rem 0.75rem', fontSize: '0.75rem' }}
+                                    >
+                                      <Play size={12} fill="#ffffff" />
+                                      <span>Play</span>
+                                    </button>
+                                    <button
+                                      onClick={() => handleRemoveFromPartyQueue(item.id)}
+                                      title="Remove from queue"
+                                      style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: 'pointer', padding: '0.3rem' }}
+                                    >
+                                      <Trash2 size={15} />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '1.25rem' }}>
+                      {/* Host Card */}
+                      <div className="apple-glass" style={{ padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                        <h2 style={{ fontSize: '1.15rem', fontWeight: 700 }}>Start a Party</h2>
+                        <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                          Create a room and share the 6-letter code so others can listen along in sync.
+                        </p>
+                        <input
+                          type="text"
+                          className="apple-search-input"
+                          placeholder="Party name (optional)"
+                          value={partyNameInput}
+                          onChange={(e) => setPartyNameInput(e.target.value)}
+                          style={{ paddingLeft: '1rem' }}
+                        />
+                        <button
+                          onClick={handleCreateParty}
+                          disabled={partyLoading}
+                          className="btn-apple-primary"
+                          style={{ justifyContent: 'center' }}
+                        >
+                          {partyLoading ? <Loader2 size={16} className="animate-spin" /> : 'Create Party'}
+                        </button>
+                      </div>
+
+                      {/* Join Card */}
+                      <form
+                        onSubmit={handleJoinParty}
+                        className="apple-glass"
+                        style={{ padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}
+                      >
+                        <h2 style={{ fontSize: '1.15rem', fontWeight: 700 }}>Join a Party</h2>
+                        <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                          Enter the 6-character code from the host device to join and sync playback.
+                        </p>
+                        <input
+                          type="text"
+                          className="apple-search-input"
+                          placeholder="Enter 6-letter code"
+                          value={partyJoinCode}
+                          onChange={(e) => setPartyJoinCode(e.target.value.toUpperCase())}
+                          maxLength={8}
+                          style={{ paddingLeft: '1rem', fontFamily: 'var(--font-mono)', letterSpacing: '0.12em', textTransform: 'uppercase' }}
+                        />
+                        <button
+                          type="submit"
+                          disabled={partyLoading || !partyJoinCode.trim()}
+                          className="btn-apple-secondary"
+                          style={{ justifyContent: 'center' }}
+                        >
+                          {partyLoading ? <Loader2 size={16} className="animate-spin" /> : 'Join Party'}
+                        </button>
+                      </form>
+                    </div>
+                  )}
+                </div>
               )}
 
               {/* TAB: FAVORITES / LIKED SONGS */}
@@ -2286,6 +2969,126 @@ export default function WorkspacePage() {
                     background: 'radial-gradient(circle, rgba(250, 36, 60, 0.4) 0%, transparent 70%)',
                     pointerEvents: 'none',
                   }} />
+                </div>
+              )}
+
+              {/* Suggested Songs Based on Listen History */}
+              {(suggestedLoading || suggestedSongs.length > 0) && (
+                <div style={{ marginBottom: '2.5rem' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <div>
+                      <h2 style={{ fontSize: '1.35rem', fontWeight: 700, letterSpacing: '-0.02em' }}>Suggested For You</h2>
+                      {listenHistory[0] && (
+                        <div style={{ fontSize: '0.8rem', color: 'var(--text-tertiary)', marginTop: '0.15rem' }}>
+                          Based on your listen history ({listenHistory[0].title})
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      onClick={() => setActiveTab('explore')}
+                      style={{ background: 'none', border: 'none', color: 'var(--apple-pink)', fontWeight: 600, fontSize: '0.875rem', cursor: 'pointer' }}
+                    >
+                      Explore More
+                    </button>
+                  </div>
+
+                  {suggestedLoading ? (
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '0.85rem' }}>
+                      {[1, 2, 3, 4].map((i) => (
+                        <div key={i} style={{ display: 'flex', alignItems: 'center', gap: '0.85rem', padding: '0.75rem 1rem' }}>
+                          <div className="apple-skeleton" style={{ width: '3.25rem', height: '3.25rem', borderRadius: '0.65rem' }} />
+                          <div style={{ flex: 1 }}>
+                            <div className="apple-skeleton" style={{ height: '14px', width: '70%', marginBottom: '8px' }} />
+                            <div className="apple-skeleton" style={{ height: '10px', width: '45%' }} />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '0.85rem' }}>
+                      {suggestedSongs.slice(0, 8).map((track) => {
+                        const isTrackActive = currentTrack?.id === track.id;
+                        return (
+                          <div
+                            key={`sug_${track.id}`}
+                            onClick={() => {
+                              setOnlineQueue(suggestedSongs);
+                              playTrack(track);
+                            }}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '0.85rem',
+                              padding: '0.75rem 1rem',
+                              borderRadius: 'var(--radius-md)',
+                              background: isTrackActive ? 'rgba(250, 36, 60, 0.12)' : 'rgba(255, 255, 255, 0.04)',
+                              cursor: 'pointer',
+                              transition: 'background 0.15s var(--ease-apple)',
+                            }}
+                          >
+                            <div style={{
+                              width: '3.25rem',
+                              height: '3.25rem',
+                              borderRadius: '0.65rem',
+                              background: track.imageUrl ? 'none' : getTrackGradient(track.id),
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              flexShrink: 0,
+                              overflow: 'hidden',
+                            }}>
+                              {track.imageUrl ? (
+                                <img
+                                  src={`/api/jiosaavn/image?url=${encodeURIComponent(track.imageUrl)}`}
+                                  alt={track.title}
+                                  style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                                />
+                              ) : (
+                                <Play size={18} fill="#ffffff" color="#ffffff" />
+                              )}
+                            </div>
+
+                            <div style={{ flex: 1, overflow: 'hidden' }}>
+                              <div style={{
+                                fontWeight: 600,
+                                fontSize: '0.9125rem',
+                                color: isTrackActive ? 'var(--apple-pink)' : '#ffffff',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}>
+                                {track.title}
+                              </div>
+                              <div style={{ fontSize: '0.78125rem', color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {track.artist}
+                              </div>
+                            </div>
+
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setMenuTrack(track);
+                              }}
+                              title="Song Options"
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                color: 'var(--text-secondary)',
+                                padding: '0.35rem',
+                                cursor: 'pointer',
+                                borderRadius: '50%',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                              }}
+                            >
+                              <MoreVertical size={16} />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -4188,8 +4991,8 @@ export default function WorkspacePage() {
     </main>
   </div>
 
-  {/* FLOATING MINI PLAYER WITH INLINE PLAYBACK CONTROLS */}
-  {currentTrack && (
+  {/* FLOATING MINI PLAYER WITH INLINE PLAYBACK CONTROLS (hidden on YouTube tab) */}
+  {currentTrack && activeTab !== 'videos' && (
     <div
       style={{
         position: 'fixed',
@@ -5129,6 +5932,7 @@ export default function WorkspacePage() {
           { id: 'explore' as const, label: 'Explore', icon: Radio },
           { id: 'videos' as const, label: 'YouTube', icon: Film },
           { id: 'movies' as const, label: 'Movies', icon: Clapperboard },
+          { id: 'party' as const, label: 'Party', icon: Users },
           { id: 'tracks' as const, label: 'Songs', icon: Music },
           { id: 'playlists' as const, label: 'Playlists', icon: ListMusic },
           { id: 'favorites' as const, label: 'Favorites', icon: Heart },
@@ -5418,6 +6222,22 @@ export default function WorkspacePage() {
                 <Plus size={16} />
                 <span>Add to Playlist...</span>
               </button>
+
+              {/* Add to Party Queue (any party member) */}
+              {partyState && (
+                <button
+                  onClick={() => {
+                    const trk = menuTrack;
+                    setMenuTrack(null);
+                    handleAddToPartyQueue(trk);
+                  }}
+                  className="btn-apple-secondary"
+                  style={{ justifyContent: 'flex-start', padding: '0.7rem 0.85rem', width: '100%', gap: '0.75rem', fontSize: '0.875rem' }}
+                >
+                  <Users size={16} color="var(--apple-pink)" />
+                  <span>Add to Party Queue ({partyState.code})</span>
+                </button>
+              )}
 
               {/* Start Radio */}
               <button

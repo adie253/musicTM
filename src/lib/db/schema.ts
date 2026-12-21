@@ -53,6 +53,28 @@ export const favorites = sqliteTable('favorites', {
   createdAt: integer('created_at').notNull(),
 });
 
+export const parties = sqliteTable('parties', {
+  id: text('id').primaryKey(), // 6-char room code
+  hostUserId: text('host_user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  hostName: text('host_name').notNull(),
+  name: text('name').notNull(),
+  trackId: text('track_id'),
+  trackData: text('track_data'),
+  isPlaying: integer('is_playing').notNull().default(0),
+  positionSec: integer('position_sec').notNull().default(0),
+  updatedAt: integer('updated_at').notNull(),
+  createdAt: integer('created_at').notNull(),
+});
+
+export const partyQueue = sqliteTable('party_queue', {
+  id: text('id').primaryKey(),
+  partyId: text('party_id').notNull().references(() => parties.id, { onDelete: 'cascade' }),
+  trackId: text('track_id').notNull(),
+  trackData: text('track_data').notNull(),
+  addedBy: text('added_by').notNull(),
+  createdAt: integer('created_at').notNull(),
+});
+
 export type User = typeof users.$inferSelect;
 export type NewUser = typeof users.$inferInsert;
 export type Track = typeof tracks.$inferSelect;

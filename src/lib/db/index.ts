@@ -131,5 +131,31 @@ export async function ensureDbInitialized() {
     );
   `);
 
+  await client.execute(`
+    CREATE TABLE IF NOT EXISTS parties (
+      id TEXT PRIMARY KEY,
+      host_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      host_name TEXT NOT NULL,
+      name TEXT NOT NULL,
+      track_id TEXT,
+      track_data TEXT,
+      is_playing INTEGER NOT NULL DEFAULT 0,
+      position_sec INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+  `);
+
+  await client.execute(`
+    CREATE TABLE IF NOT EXISTS party_queue (
+      id TEXT PRIMARY KEY,
+      party_id TEXT NOT NULL REFERENCES parties(id) ON DELETE CASCADE,
+      track_id TEXT NOT NULL,
+      track_data TEXT NOT NULL,
+      added_by TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+  `);
+
   initialized = true;
 }
