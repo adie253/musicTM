@@ -129,29 +129,89 @@ export function formatSongItem(item: any): JioSaavnSong | null {
 }
 
 /**
- * Search JioSaavn for songs matching a query
+ * Fetch full song details by comma-separated IDs (fills missing encrypted_media_url)
+ */
+async function fetchSongsByIds(ids: string[]): Promise<JioSaavnSong[]> {
+  if (ids.length === 0) return [];
+  const url = `${JIOSAAVN_BASE_URL}?__call=song.getDetails&_format=json&_marker=0&cc=in&pids=${encodeURIComponent(
+    ids.slice(0, 25).join(',')
+  )}`;
+  try {
+    const res = await fetch(url, { headers: DEFAULT_HEADERS });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const rawList = Array.isArray(data?.songs)
+      ? data.songs
+      : Object.values(data || {}).filter((v: any) => v && typeof v === 'object' && v.id);
+    const out: JioSaavnSong[] = [];
+    for (const item of rawList) {
+      const song = formatSongItem(item);
+      if (song && song.mediaUrls['96']) out.push(song);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Search JioSaavn for songs matching a query (merges search.getResults + v4 + autocomplete details)
  */
 export async function searchSongs(
   query: string,
   page = 1,
-  limit = 20
+  limit = 25
 ): Promise<JioSaavnSong[]> {
-  const url = `${JIOSAAVN_BASE_URL}?__call=search.getResults&_format=json&_marker=0&cc=in&p=${page}&n=${limit}&q=${encodeURIComponent(
+  const n = Math.max(limit, 30);
+  const legacyUrl = `${JIOSAAVN_BASE_URL}?__call=search.getResults&_format=json&_marker=0&cc=in&p=${page}&n=${n}&q=${encodeURIComponent(
+    query
+  )}`;
+  const v4Url = `${JIOSAAVN_BASE_URL}?__call=search.getResults&api_version=4&_format=json&_marker=0&ctx=web6dot0&cc=in&p=${page}&n=${n}&q=${encodeURIComponent(
     query
   )}`;
 
   try {
-    const res = await fetch(url, { headers: DEFAULT_HEADERS });
-    if (!res.ok) throw new Error(`Search request failed: ${res.status}`);
+    const [legacyRes, v4Res, autoData] = await Promise.all([
+      fetch(legacyUrl, { headers: DEFAULT_HEADERS }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch(v4Url, { headers: DEFAULT_HEADERS }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      page === 1 ? getAutocompleteSuggestions(query).catch(() => null) : Promise.resolve(null),
+    ]);
 
-    const data = await res.json();
-    const results = data.results || [];
-
+    const seen = new Set<string>();
     const formatted: JioSaavnSong[] = [];
-    for (const item of results) {
-      const song = formatSongItem(item);
-      if (song && song.mediaUrls['96']) {
-        formatted.push(song);
+    const missingDetailIds: string[] = [];
+
+    const ingest = (items: any[]) => {
+      for (const item of items) {
+        if (!item?.id || seen.has(item.id)) continue;
+        const song = formatSongItem(item);
+        if (song && song.mediaUrls['96']) {
+          seen.add(song.id);
+          formatted.push(song);
+        } else if (item.id) {
+          missingDetailIds.push(item.id);
+        }
+      }
+    };
+
+    ingest(v4Res?.results || []);
+    ingest(legacyRes?.results || []);
+
+    if (autoData?.songs?.length) {
+      for (const s of autoData.songs) {
+        if (s.id && !seen.has(s.id)) {
+          missingDetailIds.push(s.id);
+        }
+      }
+    }
+
+    if (missingDetailIds.length > 0) {
+      const detailed = await fetchSongsByIds([...new Set(missingDetailIds)]);
+      for (const song of detailed) {
+        if (!seen.has(song.id)) {
+          seen.add(song.id);
+          formatted.push(song);
+        }
       }
     }
 
@@ -262,9 +322,53 @@ export async function getAutocompleteSuggestions(query: string): Promise<Autocom
   }
 }
 
+const VIBE_GROUPS: Array<{ tag: string; pattern: RegExp; queryHint: string }> = [
+  { tag: 'lofi', pattern: /\b(lo-?fi|slowed|reverb|chillhop)\b/i, queryHint: 'lofi chill' },
+  { tag: 'acoustic', pattern: /\b(unplugged|acoustic|piano|stripped)\b/i, queryHint: 'unplugged acoustic' },
+  { tag: 'party', pattern: /\b(remix|dj|mashup|club|party|dance|bass)\b/i, queryHint: 'party dance hits' },
+  { tag: 'sufi', pattern: /\b(sufi|qawwali|ghazal|kalam)\b/i, queryHint: 'sufi soulful' },
+  { tag: 'sad', pattern: /\b(sad|dard|bewafa|tanhai|judai|heartbreak|broken)\b/i, queryHint: 'sad soulful' },
+  { tag: 'romantic', pattern: /\b(love|romantic|ishq|pyar|mohabbat|dil)\b/i, queryHint: 'romantic melodies' },
+  { tag: 'devotional', pattern: /\b(bhajan|aarti|mantra|chalisa|devotional|shabad)\b/i, queryHint: 'devotional bhajan' },
+  { tag: 'hiphop', pattern: /\b(rap|hip-?hop|drill|trap|cypher|freestyle)\b/i, queryHint: 'desi hip hop rap' },
+];
+
+function detectVibes(text: string): string[] {
+  return VIBE_GROUPS.filter((g) => g.pattern.test(text)).map((g) => g.tag);
+}
+
+function normalizeTitleKey(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, '')
+    .replace(/[^a-z0-9\u0900-\u097f]+/g, ' ')
+    .trim();
+}
+
+async function fetchJioSaavnReco(rawSongId: string): Promise<JioSaavnSong[]> {
+  if (!rawSongId) return [];
+  const url = `${JIOSAAVN_BASE_URL}?__call=reco.getreco&api_version=4&_format=json&_marker=0&ctx=web6dot0&pid=${encodeURIComponent(
+    rawSongId
+  )}`;
+  try {
+    const res = await fetch(url, { headers: DEFAULT_HEADERS });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const list = Array.isArray(data) ? data : data?.results || data?.songs || [];
+    const out: JioSaavnSong[] = [];
+    for (const item of list) {
+      const song = formatSongItem(item);
+      if (song && song.mediaUrls['96']) out.push(song);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Intelligent Next-Song Recommendation Algorithm
- * Given a seed track, finds tonally similar tracks from the same artist, language, and soundtrack.
+ * Uses JioSaavn's native reco engine + vibe/mood/language/era scoring to keep the same vibe.
  */
 export async function getSongRecommendations(seed: {
   id?: string;
@@ -274,67 +378,143 @@ export async function getSongRecommendations(seed: {
   language?: string;
 }): Promise<JioSaavnSong[]> {
   const seedTitleClean = (seed.title || '').toLowerCase().trim();
+  const seedTitleKey = normalizeTitleKey(seed.title || '');
+  const rawId = seed.id ? seed.id.replace(/^saavn_/, '') : '';
 
-  // Extract clean primary artist (before comma, &, feat, ft)
-  const primaryArtist = (seed.artist || '')
-    .split(/[,&/]|feat\.|ft\./i)[0]
-    .trim();
-
-  // Clean album name
-  const cleanAlbum = (seed.album || '').trim();
-
-  const queries: string[] = [];
-
-  // Query 1: Primary artist + language hits
-  if (primaryArtist) {
-    const lang = seed.language ? ` ${seed.language}` : '';
-    queries.push(`${primaryArtist}${lang} top hits`);
+  // Enrich seed metadata if we have a JioSaavn ID
+  let seedLanguage = (seed.language || '').toLowerCase().trim();
+  let seedYear = 0;
+  let seedArtists = (seed.artist || '').toLowerCase();
+  if (rawId && seed.id?.startsWith('saavn_')) {
+    const details = await fetchSongsByIds([rawId]);
+    if (details[0]) {
+      if (!seedLanguage) seedLanguage = (details[0].language || '').toLowerCase();
+      seedYear = parseInt(details[0].year || '0', 10) || 0;
+      if (details[0].artist) seedArtists = details[0].artist.toLowerCase();
+    }
   }
 
-  // Query 2: Album / Movie soundtrack companion songs
+  const artistList = (seed.artist || '')
+    .split(/[,&/]|feat\.|ft\./i)
+    .map((a) => a.trim())
+    .filter(Boolean);
+  const primaryArtist = artistList[0] || '';
+  const secondaryArtist = artistList[1] || '';
+
+  const rawAlbum = (seed.album || '').trim();
+  const isSyntheticAlbum = /^(online stream|smart radio|smart autoplay|suggested)$/i.test(rawAlbum);
+  const cleanAlbum = isSyntheticAlbum ? '' : rawAlbum;
+
+  const seedVibes = detectVibes(`${seed.title} ${cleanAlbum}`);
+  const isSeedVariant = /\b(lofi|lo-fi|slowed|reverb|remix|dj|8d|mashup)\b/i.test(seed.title);
+
+  const queries: string[] = [];
+  if (primaryArtist) {
+    const vibeHint = seedVibes.length > 0
+      ? VIBE_GROUPS.find((g) => g.tag === seedVibes[0])?.queryHint || ''
+      : '';
+    queries.push(`${primaryArtist}${seedLanguage ? ` ${seedLanguage}` : ''}${vibeHint ? ` ${vibeHint}` : ''} songs`.trim());
+  }
+  if (secondaryArtist && secondaryArtist.toLowerCase() !== primaryArtist.toLowerCase()) {
+    queries.push(`${secondaryArtist}${seedLanguage ? ` ${seedLanguage}` : ''} hits`);
+  }
   if (cleanAlbum && cleanAlbum.toLowerCase() !== seedTitleClean) {
     queries.push(`${cleanAlbum} songs`);
   }
-
-  // Fallback query if none
+  if (seedVibes.length > 0) {
+    const hint = VIBE_GROUPS.find((g) => g.tag === seedVibes[0])?.queryHint;
+    if (hint) queries.push(`${seedLanguage || 'hindi'} ${hint}`.trim());
+  }
   if (queries.length === 0) {
-    queries.push(`${seed.title} similar hits`);
+    queries.push(`${seed.title} ${seedLanguage || ''} songs`.trim());
   }
 
-  const collectedSongs: JioSaavnSong[] = [];
   const seenIds = new Set<string>();
+  const seenTitleKeys = new Set<string>();
+  if (rawId) seenIds.add(rawId);
+  if (seed.id) seenIds.add(seed.id);
+  if (seedTitleKey) seenTitleKeys.add(seedTitleKey);
 
-  // If seed has an ID, mark it so we don't recommend the same song
-  if (seed.id) {
-    const rawId = seed.id.replace('saavn_', '');
-    seenIds.add(rawId);
-    seenIds.add(seed.id);
+  const candidates = new Map<string, { song: JioSaavnSong; score: number }>();
+
+  const addCandidate = (song: JioSaavnSong, baseBonus: number) => {
+    if (seenIds.has(song.id) || seenIds.has(`saavn_${song.id}`)) return;
+    const tKey = normalizeTitleKey(song.title);
+    if (!tKey || seenTitleKeys.has(tKey)) return;
+
+    let score = baseBonus;
+    const candLang = (song.language || '').toLowerCase();
+    if (seedLanguage) {
+      score += candLang === seedLanguage ? 4 : -4;
+    }
+
+    const candArtist = (song.artist || '').toLowerCase();
+    if (primaryArtist && candArtist.includes(primaryArtist.toLowerCase())) {
+      score += 3;
+    } else if (secondaryArtist && candArtist.includes(secondaryArtist.toLowerCase())) {
+      score += 2;
+    } else if (seedArtists && candArtist && seedArtists.split(',')[0].trim() === candArtist.split(',')[0].trim()) {
+      score += 2;
+    }
+
+    const candVibes = detectVibes(`${song.title} ${song.album}`);
+    if (seedVibes.length > 0 && candVibes.some((v) => seedVibes.includes(v))) {
+      score += 3;
+    }
+
+    const isCandVariant = /\b(lofi|lo-fi|slowed|reverb|remix|dj|8d|mashup)\b/i.test(song.title);
+    if (!isSeedVariant && isCandVariant) {
+      score -= 4;
+    }
+
+    if (seedYear > 0 && song.year) {
+      const candYear = parseInt(song.year, 10) || 0;
+      if (candYear > 0 && Math.abs(candYear - seedYear) <= 5) {
+        score += 2;
+      }
+    }
+
+    const existing = candidates.get(song.id);
+    if (!existing || existing.score < score) {
+      candidates.set(song.id, { song, score });
+    }
+  };
+
+  // Run native JioSaavn recommendations + vibe searches in parallel
+  const [nativeReco, ...searchBatches] = await Promise.all([
+    rawId && seed.id?.startsWith('saavn_') ? fetchJioSaavnReco(rawId) : Promise.resolve([]),
+    ...queries.slice(0, 3).map((q) => searchSongs(q, 1, 15)),
+  ]);
+
+  for (const song of nativeReco) addCandidate(song, 5);
+  for (const batch of searchBatches) {
+    for (const song of batch) addCandidate(song, 1);
   }
 
-  for (const q of queries) {
-    const results = await searchSongs(q, 1, 15);
-    for (const song of results) {
+  // Sort by vibe score descending and deduplicate normalized titles
+  const ranked: JioSaavnSong[] = [];
+  for (const { song } of [...candidates.values()].sort((a, b) => b.score - a.score)) {
+    const tKey = normalizeTitleKey(song.title);
+    if (seenTitleKeys.has(tKey)) continue;
+    seenTitleKeys.add(tKey);
+    seenIds.add(song.id);
+    ranked.push(song);
+    if (ranked.length >= 20) break;
+  }
+
+  if (ranked.length < 5) {
+    const trending = await getTrendingSongs(12);
+    for (const song of trending) {
       if (!seenIds.has(song.id) && !seenIds.has(`saavn_${song.id}`)) {
-        // Also ensure not exact same title
-        if (song.title.toLowerCase().trim() !== seedTitleClean) {
+        const tKey = normalizeTitleKey(song.title);
+        if (!seenTitleKeys.has(tKey)) {
+          seenTitleKeys.add(tKey);
           seenIds.add(song.id);
-          collectedSongs.push(song);
+          ranked.push(song);
         }
       }
     }
-    if (collectedSongs.length >= 20) break;
   }
 
-  // Fallback to trending if not enough
-  if (collectedSongs.length < 5) {
-    const trending = await getTrendingSongs(10);
-    for (const song of trending) {
-      if (!seenIds.has(song.id) && !seenIds.has(`saavn_${song.id}`)) {
-        seenIds.add(song.id);
-        collectedSongs.push(song);
-      }
-    }
-  }
-
-  return collectedSongs;
+  return ranked;
 }

@@ -84,6 +84,7 @@ export default function VideoSongsView() {
   const [activeVideo, setActiveVideo] = useState<VideoResult | null>(null);
   const [similarVideos, setSimilarVideos] = useState<VideoResult[]>([]);
   const [loadingSimilar, setLoadingSimilar] = useState(false);
+  const [autoplay, setAutoplay] = useState(true);
   const [iframeError, setIframeError] = useState(false);
   const [nextPageToken, setNextPageToken] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -92,6 +93,11 @@ export default function VideoSongsView() {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const reqIdRef = useRef(0);
   const similarReqIdRef = useRef(0);
+  const playerContainerRef = useRef<HTMLDivElement>(null);
+  const ytPlayerRef = useRef<any>(null);
+  const watchedIdsRef = useRef<Set<string>>(new Set());
+  const autoplayRef = useRef(autoplay);
+  autoplayRef.current = autoplay;
 
   async function fetchVideos(query: string, pageToken?: string, maxResults = 20) {
     const params = new URLSearchParams({ q: query, maxResults: String(maxResults) });
@@ -132,10 +138,78 @@ export default function VideoSongsView() {
   }
 
   function selectVideo(video: VideoResult) {
+    watchedIdsRef.current.add(video.id);
     setActiveVideo(video);
     setIframeError(false);
     loadSimilarVideos(video);
   }
+
+  const playNextRef = useRef<() => void>(() => {});
+  playNextRef.current = () => {
+    if (!activeVideo) return;
+    const pool = [...similarVideos, ...videos].filter((v) => v.id !== activeVideo.id);
+    if (pool.length === 0) return;
+    const unwatched = pool.find((v) => !watchedIdsRef.current.has(v.id));
+    selectVideo(unwatched || pool[0]);
+  };
+
+  useEffect(() => {
+    if (!activeVideo || iframeError) return;
+    let disposed = false;
+
+    const initPlayer = () => {
+      if (disposed || !playerContainerRef.current || !(window as any).YT?.Player) return;
+      try {
+        ytPlayerRef.current?.destroy?.();
+      } catch {}
+      playerContainerRef.current.innerHTML = '<div id="yt-embed-target" style="width:100%;height:100%"></div>';
+      ytPlayerRef.current = new (window as any).YT.Player('yt-embed-target', {
+        videoId: activeVideo.id,
+        width: '100%',
+        height: '100%',
+        playerVars: {
+          autoplay: 1,
+          rel: 0,
+          modestbranding: 1,
+          playsinline: 1,
+          origin: typeof window !== 'undefined' ? window.location.origin : undefined,
+        },
+        events: {
+          onStateChange: (event: any) => {
+            if (event?.data === 0 && autoplayRef.current) {
+              playNextRef.current();
+            }
+          },
+          onError: () => {
+            if (!disposed) setIframeError(true);
+          },
+        },
+      });
+    };
+
+    if ((window as any).YT?.Player) {
+      initPlayer();
+    } else {
+      const prevReady = (window as any).onYouTubeIframeAPIReady;
+      (window as any).onYouTubeIframeAPIReady = () => {
+        prevReady?.();
+        initPlayer();
+      };
+      if (!document.querySelector('script[src="https://www.youtube.com/iframe_api"]')) {
+        const tag = document.createElement('script');
+        tag.src = 'https://www.youtube.com/iframe_api';
+        document.head.appendChild(tag);
+      }
+    }
+
+    return () => {
+      disposed = true;
+      try {
+        ytPlayerRef.current?.destroy?.();
+      } catch {}
+      ytPlayerRef.current = null;
+    };
+  }, [activeVideo?.id, iframeError]);
 
   async function loadChip(chip: typeof PRESET_CHIPS[0]) {
     const reqId = ++reqIdRef.current;
@@ -337,117 +411,191 @@ export default function VideoSongsView() {
         ))}
       </div>
 
-      {/* Inline Video Player */}
+      {/* YouTube-style Watch Layout: Player + Up Next Suggestions */}
       {activeVideo && (
-        <div style={{
-          borderRadius: '16px', overflow: 'hidden', marginBottom: '2rem',
-          border: '1px solid rgba(255,255,255,0.1)',
-          background: '#000', boxShadow: '0 8px 40px rgba(0,0,0,0.6)',
-        }}>
-          {iframeError ? (
-            /* Fallback when embed is blocked */
-            <div style={{
-              position: 'relative', paddingBottom: '56.25%', background: '#0d0d0d',
-              overflow: 'hidden',
-            }}>
-              {activeVideo.thumbnail && (
-                <img
-                  src={activeVideo.thumbnail}
-                  alt={activeVideo.title}
-                  style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover', opacity: 0.35, filter: 'blur(4px)' }}
-                />
-              )}
+        <div
+          className="yt-watch-layout"
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'minmax(0, 1fr) 340px',
+            gap: '1.25rem',
+            marginBottom: '2rem',
+            alignItems: 'start',
+          }}
+        >
+          <style>{`
+            @media (max-width: 960px) {
+              .yt-watch-layout { grid-template-columns: 1fr !important; }
+            }
+          `}</style>
+
+          {/* Left: Video Player & Info */}
+          <div style={{
+            borderRadius: '16px', overflow: 'hidden',
+            border: '1px solid rgba(255,255,255,0.1)',
+            background: '#000', boxShadow: '0 8px 40px rgba(0,0,0,0.6)',
+          }}>
+            {iframeError ? (
               <div style={{
-                position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
-                alignItems: 'center', justifyContent: 'center', gap: '1rem', padding: '2rem',
+                position: 'relative', paddingBottom: '56.25%', background: '#0d0d0d',
+                overflow: 'hidden',
               }}>
-                <AlertCircle size={36} color="#ff453a" />
-                <div style={{ color: '#fff', fontWeight: 700, fontSize: '1rem', textAlign: 'center' }}>Embedding disabled for this video</div>
-                <div style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.82rem', textAlign: 'center', maxWidth: 320 }}>
-                  The uploader has restricted embedding. Watch it directly on YouTube.
+                {activeVideo.thumbnail && (
+                  <img
+                    src={activeVideo.thumbnail}
+                    alt={activeVideo.title}
+                    style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover', opacity: 0.35, filter: 'blur(4px)' }}
+                  />
+                )}
+                <div style={{
+                  position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
+                  alignItems: 'center', justifyContent: 'center', gap: '1rem', padding: '2rem',
+                }}>
+                  <AlertCircle size={36} color="#ff453a" />
+                  <div style={{ color: '#fff', fontWeight: 700, fontSize: '1rem', textAlign: 'center' }}>Embedding disabled for this video</div>
+                  <div style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.82rem', textAlign: 'center', maxWidth: 320 }}>
+                    The uploader has restricted embedding. Watch it directly on YouTube.
+                  </div>
+                  <a
+                    href={`https://www.youtube.com/watch?v=${activeVideo.id}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{
+                      display: 'flex', alignItems: 'center', gap: '0.5rem',
+                      padding: '0.65rem 1.5rem', borderRadius: '999px',
+                      background: '#ff0000', color: '#fff',
+                      fontWeight: 700, fontSize: '0.875rem', textDecoration: 'none',
+                      boxShadow: '0 4px 16px rgba(255,0,0,0.4)',
+                    }}
+                  >
+                    <ExternalLink size={15} /> Watch on YouTube
+                  </a>
                 </div>
+              </div>
+            ) : (
+              <div style={{ position: 'relative', paddingBottom: '56.25%', height: 0, background: '#000' }}>
+                <div
+                  ref={playerContainerRef}
+                  style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%' }}
+                />
+              </div>
+            )}
+
+            <div style={{ padding: '1rem 1.25rem', background: 'rgba(255,255,255,0.03)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap' }}>
+              <div style={{ minWidth: 0, flex: '1 1 200px' }}>
+                <div style={{ fontWeight: 700, fontSize: '0.98rem', color: '#fff', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{activeVideo.title}</div>
+                <div style={{ fontSize: '0.8rem', color: 'rgba(255,255,255,0.55)', marginTop: '0.2rem' }}>{activeVideo.channelTitle}</div>
+              </div>
+              <div style={{ display: 'flex', gap: '0.5rem', flexShrink: 0, flexWrap: 'wrap' }}>
+                <button
+                  onClick={() => setAutoplay(prev => !prev)}
+                  style={{
+                    background: autoplay ? 'rgba(250,36,60,0.18)' : 'rgba(255,255,255,0.08)',
+                    border: `1px solid ${autoplay ? 'rgba(250,36,60,0.45)' : 'rgba(255,255,255,0.12)'}`,
+                    borderRadius: '8px',
+                    padding: '0.4rem 0.75rem',
+                    color: autoplay ? '#ff6b81' : 'rgba(255,255,255,0.7)',
+                    fontSize: '0.78rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Autoplay: {autoplay ? 'On' : 'Off'}
+                </button>
                 <a
                   href={`https://www.youtube.com/watch?v=${activeVideo.id}`}
                   target="_blank"
                   rel="noreferrer"
-                  style={{
-                    display: 'flex', alignItems: 'center', gap: '0.5rem',
-                    padding: '0.65rem 1.5rem', borderRadius: '999px',
-                    background: '#ff0000', color: '#fff',
-                    fontWeight: 700, fontSize: '0.875rem', textDecoration: 'none',
-                    boxShadow: '0 4px 16px rgba(255,0,0,0.4)',
-                  }}
+                  style={{ background: 'rgba(255,255,255,0.08)', border: '1px solid rgba(255,255,255,0.12)', borderRadius: '8px', padding: '0.4rem 0.8rem', color: 'rgba(255,255,255,0.7)', fontSize: '0.78rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.4rem', textDecoration: 'none' }}
                 >
-                  <ExternalLink size={15} /> Watch on YouTube
+                  <ExternalLink size={13} /> YouTube
                 </a>
+                <button
+                  onClick={() => { setActiveVideo(null); setSimilarVideos([]); setIframeError(false); }}
+                  style={{ background: 'rgba(255,255,255,0.08)', border: '1px solid rgba(255,255,255,0.12)', borderRadius: '8px', padding: '0.4rem 0.8rem', color: 'rgba(255,255,255,0.7)', fontSize: '0.78rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.4rem' }}
+                >
+                  <X size={13} /> Close
+                </button>
               </div>
-            </div>
-          ) : (
-              <div style={{ position: 'relative', paddingBottom: '56.25%', height: 0 }}>
-                <iframe
-                  key={activeVideo.id}
-                  src={`https://www.youtube-nocookie.com/embed/${activeVideo.id}?autoplay=1&rel=0&modestbranding=1`}
-                  style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', border: 'none' }}
-                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                  referrerPolicy="strict-origin-when-cross-origin"
-                  allowFullScreen
-                  title={activeVideo.title}
-                  onError={() => setIframeError(true)}
-                />
-              </div>
-          )}
-          <div style={{ padding: '1rem 1.25rem', background: 'rgba(255,255,255,0.03)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem' }}>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontWeight: 700, fontSize: '0.95rem', color: '#fff', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{activeVideo.title}</div>
-              <div style={{ fontSize: '0.8rem', color: 'rgba(255,255,255,0.5)', marginTop: '0.2rem' }}>{activeVideo.channelTitle}</div>
-            </div>
-            <div style={{ display: 'flex', gap: '0.5rem', flexShrink: 0 }}>
-              <a
-                href={`https://www.youtube.com/watch?v=${activeVideo.id}`}
-                target="_blank"
-                rel="noreferrer"
-                style={{ background: 'rgba(255,255,255,0.08)', border: '1px solid rgba(255,255,255,0.12)', borderRadius: '8px', padding: '0.4rem 0.8rem', color: 'rgba(255,255,255,0.7)', fontSize: '0.78rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.4rem', textDecoration: 'none' }}
-              >
-                <ExternalLink size={13} /> YouTube
-              </a>
-              <button
-                onClick={() => { setActiveVideo(null); setSimilarVideos([]); setIframeError(false); }}
-                style={{ background: 'rgba(255,255,255,0.08)', border: '1px solid rgba(255,255,255,0.12)', borderRadius: '8px', padding: '0.4rem 0.8rem', color: 'rgba(255,255,255,0.7)', fontSize: '0.78rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.4rem' }}
-              >
-                <X size={13} /> Close
-              </button>
             </div>
           </div>
 
-          {/* Similar Video Suggestions */}
-          {(loadingSimilar || similarVideos.length > 0) && (
-            <div style={{ padding: '1rem 1.25rem', borderTop: '1px solid rgba(255,255,255,0.08)', background: 'rgba(255,255,255,0.02)' }}>
-              <div style={{ fontSize: '0.78rem', fontWeight: 700, color: 'rgba(255,255,255,0.65)', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '0.75rem' }}>
-                Similar Videos
-              </div>
-              {loadingSimilar ? (
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'rgba(255,255,255,0.5)', fontSize: '0.82rem', padding: '0.5rem 0' }}>
-                  <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-                  <span>Loading suggestions...</span>
-                </div>
-              ) : (
-                <div style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))',
-                  gap: '0.75rem',
-                }}>
-                  {similarVideos.map(v => (
-                    <VideoCard
-                      key={`sim_${v.id}`}
-                      video={v}
-                      isActive={activeVideo.id === v.id}
-                      onPlay={() => selectVideo(v)}
-                    />
-                  ))}
-                </div>
-              )}
+          {/* Right: YouTube-style Up Next & Similar Suggestions */}
+          <div style={{
+            borderRadius: '16px',
+            border: '1px solid rgba(255,255,255,0.08)',
+            background: 'rgba(255,255,255,0.03)',
+            padding: '0.9rem',
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.75rem' }}>
+              <span style={{ fontSize: '0.82rem', fontWeight: 700, color: '#fff', letterSpacing: '0.02em' }}>
+                Up Next
+              </span>
+              <span style={{ fontSize: '0.72rem', color: 'rgba(255,255,255,0.45)' }}>
+                {autoplay ? 'Autoplay enabled' : 'Autoplay paused'}
+              </span>
             </div>
-          )}
+
+            {loadingSimilar ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'rgba(255,255,255,0.5)', fontSize: '0.82rem', padding: '1rem 0' }}>
+                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                <span>Finding similar videos...</span>
+              </div>
+            ) : similarVideos.length === 0 ? (
+              <div style={{ fontSize: '0.8rem', color: 'rgba(255,255,255,0.4)', padding: '1rem 0' }}>
+                No suggestions available.
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem', maxHeight: '460px', overflowY: 'auto' }}>
+                {similarVideos.map((v, idx) => {
+                  const dur = parseIsoDuration(v.isoDuration);
+                  return (
+                    <div
+                      key={`sim_${v.id}`}
+                      onClick={() => selectVideo(v)}
+                      style={{
+                        display: 'flex',
+                        gap: '0.65rem',
+                        padding: '0.35rem',
+                        borderRadius: '10px',
+                        cursor: 'pointer',
+                        background: idx === 0 ? 'rgba(250,36,60,0.08)' : 'transparent',
+                        border: idx === 0 ? '1px solid rgba(250,36,60,0.22)' : '1px solid transparent',
+                        transition: 'background 0.15s ease',
+                      }}
+                    >
+                      <div style={{ position: 'relative', width: '136px', height: '76px', borderRadius: '8px', overflow: 'hidden', background: '#111', flexShrink: 0 }}>
+                        {v.thumbnail && (
+                          <img src={v.thumbnail} alt={v.title} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                        )}
+                        {dur && (
+                          <span style={{ position: 'absolute', bottom: '4px', right: '4px', background: 'rgba(0,0,0,0.82)', color: '#fff', fontSize: '0.65rem', fontWeight: 600, padding: '1px 5px', borderRadius: '4px' }}>
+                            {dur}
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
+                        {idx === 0 && (
+                          <span style={{ fontSize: '0.62rem', fontWeight: 700, color: 'var(--apple-pink, #fa243c)', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: '2px' }}>
+                            Up Next
+                          </span>
+                        )}
+                        <div style={{
+                          fontSize: '0.8rem', fontWeight: 600, color: '#fff', lineHeight: 1.3,
+                          display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden',
+                        }}>
+                          {v.title}
+                        </div>
+                        <div style={{ fontSize: '0.72rem', color: 'rgba(255,255,255,0.45)', marginTop: '0.2rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {v.channelTitle}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
